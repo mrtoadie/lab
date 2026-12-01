@@ -1,8 +1,12 @@
 # 🧪 lab
 
-![Ansible](https://img.shields.io/badge/Ansible-automation-red)
-![Bash](https://img.shields.io/badge/Bash-scripts-green)
-![License](https://img.shields.io/badge/license-MIT-blue)
+![Ansible](https://img.shields.io/badge/Ansible-automation-red?style=flat-square&logo=ansible&logoColor=white)
+![Bash](https://img.shields.io/badge/Bash-scripts-green?style=flat-square&logo=gnu%20bash&logoColor=white)
+![Kubernetes](https://img.shields.io/badge/Kubernetes-yaml%20examples-blue?style=flat-square&logo=kubernetes&logoColor=white)
+![Go](https://img.shields.io/badge/Go-utilities-00ADD8?style=flat-square&logo=go&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+![Repo size](https://img.shields.io/github/repo-size/mrtoadie/lab?style=flat-square&logo=github&logoColor=white)
+![Last commit](https://img.shields.io/github/last-commit/mrtoadie/lab/main?style=flat-square&logo=github&logoColor=white)
 
 > A collection of Ansible playbooks, shell scripts, and configuration examples for Linux system administration — hands-on learning, tinkering, and reusing.
 
