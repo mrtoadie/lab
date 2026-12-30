@@ -31,6 +31,12 @@ DATA_DIR="/tmp"                      # all generated JSON lands here
 REMOTE_PATH="data/cluster.json"
 LOCK_FILE="/tmp/collect.lock"
 
+# Remember the last successful collection across runs. The timestamp is
+# published as last_success so the dashboard can tell how long an outage
+# has been going on, while timestamp always reflects this run.
+STATE_DIR="${STATE_DIR:-${HOME:-/home/toadie}/.local/state/homelab-collector}"
+LAST_SUCCESS_FILE="$STATE_DIR/last_success"
+
 # Badges: local filename -> remote path in the repo
 BADGES=(
     "badge.json"         "data/badge.json"
@@ -62,6 +68,11 @@ CMD_HOSTSTATS='root_disk=$(df --output=pcent / 2>/dev/null | tail -1 | tr -dc "0
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+
+# Filled in by collect_cluster_data(), consumed by write_badges() and the
+# payload builder. Empty means "this run had real cluster data".
+COLLECTOR_ERROR=""
+LAST_SUCCESS=""
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"; }
 
@@ -125,12 +136,17 @@ to_millicores() {
 
 collect_cluster_data() {
     log "Collecting cluster metrics…"
+    COLLECTOR_ERROR=""
 
     # ------------- nodes: name / role / READY status / version / age --------
     # Built entirely via kubectl -o json + jq instead of hand-concatenated
     # strings. The status is taken explicitly from the Ready condition —
     # .status.conditions[-1] is NOT guaranteed to be the Ready condition,
     # so the old approach could report arbitrary pressure conditions.
+    #
+    # Every kubectl call is guarded: a dead API server must not abort the
+    # script (set -e) before the error state is published. The `|| ...`
+    # fallback turns a failed pipeline into a valid empty structure.
     NODES_JSON=$(kubectl get nodes -o json $KUBECTL_TIMEOUT 2>/dev/null \
         | jq -c --arg cp "$CONTROL_PLANE" '
             [.items[] | {
@@ -140,22 +156,35 @@ collect_cluster_data() {
                 version: .status.nodeInfo.kubeletVersion,
                 age: (try (((now - (.metadata.creationTimestamp | fromdateiso8601)) / 86400) | floor | "\(.)d")
                      catch "unknown")
-            }]')
+            }]') || NODES_JSON=""
     [ -n "$NODES_JSON" ] || NODES_JSON="[]"
 
     # ------------- one single pods call: totals + running pods per node -----
     # Replaces four separate `kubectl get pods -A` invocations.
+    # NOTE: `total` must be counted on .items, not on the root object —
+    # `length` on the root counts the four top-level keys (apiVersion,
+    # items, kind, metadata) and always returns 4.
     PODS_JSON=$(kubectl get pods -A -o json $KUBECTL_TIMEOUT 2>/dev/null | jq -c '
         {
-            total:   length,
+            total:   (.items | length),
             running: [.items[] | select(.status.phase == "Running")] | length,
             pending: [.items[] | select(.status.phase == "Pending")] | length,
             by_node: ([.items[]
                        | select(.status.phase == "Running" and .spec.nodeName != null)
                        | .spec.nodeName]
                       | group_by(.) | map({(.[0]): length}) | add // {})
-        }')
+        }') || PODS_JSON=""
     [ -n "$PODS_JSON" ] || PODS_JSON='{"total":0,"running":0,"pending":0,"by_node":{}}'
+
+    # ------------- did the API answer at all? -------------------------------
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    if jq -e 'length > 0' <<<"$NODES_JSON" >/dev/null 2>&1; then
+        date -u +"%Y-%m-%dT%H:%M:%SZ" > "$LAST_SUCCESS_FILE" 2>/dev/null || true
+    else
+        COLLECTOR_ERROR="kubectl could not reach the Kubernetes API (no node data)"
+        log "✗ $COLLECTOR_ERROR"
+    fi
+    LAST_SUCCESS=$(cat "$LAST_SUCCESS_FILE" 2>/dev/null || true)
 
     # ------------- kubectl top: cpu / memory per node -----------------------
     declare -A K_CPU_PCT K_CPU_CORES K_MEM_PCT K_MEM_RAW
@@ -231,14 +260,21 @@ collect_cluster_data() {
     done
 
     # ------------- remaining cluster-wide counters ---------------------------
-    NS_COUNT=$(kubectl get namespaces -o name $KUBECTL_TIMEOUT 2>/dev/null | wc -l | tr -d ' ')
-    DEPLOY_COUNT=$(kubectl get deployments -A -o name $KUBECTL_TIMEOUT 2>/dev/null | wc -l | tr -d ' ')
-    SVC_COUNT=$(kubectl get services -A -o name $KUBECTL_TIMEOUT 2>/dev/null | wc -l | tr -d ' ')
+    # grep -c counts lines and prints 0 on empty input, so a dead API yields
+    # "0" instead of an empty string that would break --argjson.
+    NS_COUNT=$(kubectl get namespaces -o name $KUBECTL_TIMEOUT 2>/dev/null | grep -c . || true)
+    DEPLOY_COUNT=$(kubectl get deployments -A -o name $KUBECTL_TIMEOUT 2>/dev/null | grep -c . || true)
+    SVC_COUNT=$(kubectl get services -A -o name $KUBECTL_TIMEOUT 2>/dev/null | grep -c . || true)
 
-    # ------------- write the payload (schema unchanged for the dashboard) ----
+    # ------------- write the payload -----------------------------------------
+    # timestamp is always "now" (the file is fresh, the watcher/dashboard can
+    # tell the collector ran); collector_error flags a failed run; last_success
+    # is the last time real node data arrived.
     jq -n \
         --arg ts "$TIMESTAMP" \
         --arg col "$LOCAL_HOST" \
+        --arg err "$COLLECTOR_ERROR" \
+        --arg ls "$LAST_SUCCESS" \
         --argjson nodes "$NODES_JSON" \
         --argjson usage "$USAGE_JSON" \
         --argjson pods "$PODS_JSON" \
@@ -248,6 +284,8 @@ collect_cluster_data() {
         '{
             timestamp:    $ts,
             collected_on: $col,
+            collector_error: (if $err == "" then null else $err end),
+            last_success: (if $ls == "" then null else $ls end),
             nodes:        $nodes,
             resource_usage: $usage,
             pods: { total: $pods.total, running: $pods.running, pending: $pods.pending },
@@ -301,16 +339,17 @@ write_badges() {
     log "✓ badge-pods.json ($msg)"
 
     # --- badge 3: telemetry freshness ---
-    # Compares the timestamp inside cluster.json against the current time.
-    # STALE_MINUTES reflects the 5-minute collect interval plus slack;
-    # if the dashboard says "Last telemetry: yesterday", this badge turns red.
+    # Age is measured against last_success, not against the write timestamp:
+    # a file rewritten during an outage is fresh on disk but carries no new
+    # cluster data. collector_error forces red regardless of age.
     local STALE_MINUTES=15
     local age_min ts_now ts_data
     ts_now=$(date +%s)
-    ts_data=$(jq -r '.timestamp | fromdateiso8601' "$DATA_FILE" 2>/dev/null || echo 0)
+    ts_data=$(jq -r '(.last_success // .timestamp) | fromdateiso8601' "$DATA_FILE" 2>/dev/null || echo 0)
     age_min=$(( (ts_now - ts_data) / 60 ))
 
-    if [ "$ts_data" -gt 0 ] && [ "$age_min" -le "$STALE_MINUTES" ]; then
+    if [ "$ts_data" -gt 0 ] && [ "$age_min" -le "$STALE_MINUTES" ] \
+       && jq -e '.collector_error == null' "$DATA_FILE" >/dev/null 2>&1; then
         color="green"
         msg=$(date -u -d "@$ts_data" +"%H:%M UTC")
     else

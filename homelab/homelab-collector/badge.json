@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "label": "k3s cluster",
+  "message": "cluster unreachable",
+  "color": "red"
+}
